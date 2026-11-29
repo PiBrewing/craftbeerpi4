@@ -1,2 +1,2 @@
-__version__ = "4.8.0.a6"
+__version__ = "4.8.0.a7"
 __codename__ = "Harvest Brew"
