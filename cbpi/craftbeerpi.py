@@ -317,7 +317,7 @@ class CraftBeerPi:
         f = Figlet(font='big')
         logger.warning("\n%s" % f.renderText("CraftBeerPi %s " % self.version))
         logger.warning("www.CraftBeerPi.com")
-        logger.warning("(c) 2021 - 2024 Manuel Fritsch / Alexander Vollkopf")
+        logger.warning("(c) 2021 - 2026 Manuel Fritsch / Alexander Vollkopf and the community")
 
     def _setup_http_index(self):
         async def http_index(request):
