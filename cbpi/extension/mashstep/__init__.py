@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import time
-import warnings
 from datetime import datetime
 from socket import timeout
 from typing import KeysView
@@ -15,6 +14,77 @@ from cbpi.api.dataclasses import Kettle, NotificationAction, NotificationType, P
 from cbpi.api.step import CBPiStep, StepResult
 from cbpi.api.timer import Timer
 from voluptuous.schema_builder import message
+
+
+def estimate_cooldown_target_time(time_array, temp_array, target_temp):
+    times = np.asarray(time_array, dtype=float)
+    temperatures = np.asarray(temp_array, dtype=float)
+    valid = np.isfinite(times) & np.isfinite(temperatures)
+    times = times[valid]
+    temperatures = temperatures[valid]
+
+    if len(times) < 3 or not np.all(np.diff(times) > 0):
+        return None
+
+    elapsed = times - times[0]
+    min_temp = np.min(temperatures)
+    max_temp = np.max(temperatures)
+    temperature_span = max_temp - min_temp
+    if temperature_span <= 0:
+        return None
+
+    min_ambient = min_temp - max(50.0, 4.0 * (temperature_span + 1.0))
+    max_ambient = min_temp - max(0.001, temperature_span * 1e-6)
+
+    def fit_model(ambient_temperature):
+        if np.any(temperatures <= ambient_temperature):
+            return np.inf, None
+
+        log_excess = np.log(temperatures - ambient_temperature)
+        slope, _ = np.polyfit(elapsed, log_excess, 1)
+        if slope >= 0:
+            return np.inf, None
+
+        cooling_constant = -slope
+        decay = np.exp(-cooling_constant * elapsed)
+        initial_excess = np.dot(decay, temperatures - ambient_temperature) / np.dot(
+            decay, decay
+        )
+        predicted = ambient_temperature + initial_excess * decay
+        error = np.mean(np.square(predicted - temperatures))
+        return error, (ambient_temperature, initial_excess, cooling_constant)
+
+    candidates = np.linspace(min_ambient, max_ambient, 161)
+    errors = np.asarray([fit_model(candidate)[0] for candidate in candidates])
+    best_index = int(np.argmin(errors))
+    if not np.isfinite(errors[best_index]):
+        return None
+
+    lower = candidates[max(0, best_index - 1)]
+    upper = candidates[min(len(candidates) - 1, best_index + 1)]
+    inverse_phi = (np.sqrt(5.0) - 1.0) / 2.0
+    for _ in range(24):
+        left = upper - inverse_phi * (upper - lower)
+        right = lower + inverse_phi * (upper - lower)
+        if fit_model(left)[0] <= fit_model(right)[0]:
+            upper = right
+        else:
+            lower = left
+
+    _, parameters = fit_model((lower + upper) / 2.0)
+    if parameters is None:
+        return None
+
+    ambient_temperature, initial_excess, cooling_constant = parameters
+    if ambient_temperature >= target_temp:
+        return None
+
+    target_excess = target_temp - ambient_temperature
+    if initial_excess <= target_excess:
+        return times[0]
+
+    predicted_time = times[0] + np.log(initial_excess / target_excess) / cooling_constant
+    return predicted_time if np.isfinite(predicted_time) else None
 
 
 @parameters(
@@ -805,10 +875,6 @@ class CooldownStep(CBPiStep):
         await self.push_update()
 
     async def on_start(self):
-        try:
-            warnings.simplefilter("ignore", np.exceptions.RankWarning)
-        except Exception as e:
-            logging.error(f"Numpy Error: {e}")
         self.temp_array = []
         self.time_array = []
         self.kettle = self.get_kettle(self.props.get("Kettle", None))
@@ -867,28 +933,30 @@ class CooldownStep(CBPiStep):
                 self.count = 0
             if time.time() >= self.next_check:
                 self.next_check = time.time() + (self.Interval * 60)
-
-                cooldown_model = np.polynomial.polynomial.Polynomial.fit(
-                    self.temp_array, self.time_array, 2
+                target_time = estimate_cooldown_target_time(
+                    self.time_array, self.temp_array, self.target_temp
                 )
-                target_time = cooldown_model(self.target_temp)
-                target_timestring = datetime.fromtimestamp(target_time)
-                self.summary = "ECT: {}".format(target_timestring.strftime("%H:%M"))
-                self.cbpi.notify(
-                    "Cooldown Step",
-                    "Current: {}°, reaching {}° at {}".format(
-                        round(current_temp, 1),
+                if target_time is None:
+                    self.summary = "ECT unavailable"
+                    logging.info(
+                        "Cooldown target %s° could not be estimated from the "
+                        "available temperature samples",
                         self.target_temp,
-                        target_timestring.strftime("%d.%m %H:%M"),
-                    ),
-                    NotificationType.INFO,
-                )
-                self.temp_array = []
-                self.time_array = []
-                self.temp_array.append(
-                    self.get_sensor_value(self.props.get("Sensor", None)).get("value")
-                )
-                self.time_array.append(time.time())
+                    )
+                else:
+                    target_timestring = datetime.fromtimestamp(target_time)
+                    self.summary = "ECT: {}".format(
+                        target_timestring.strftime("%H:%M")
+                    )
+                    self.cbpi.notify(
+                        "Cooldown Step",
+                        "Current: {}°, reaching {}° at {}".format(
+                            round(current_temp, 1),
+                            self.target_temp,
+                            target_timestring.strftime("%d.%m %H:%M"),
+                        ),
+                        NotificationType.INFO,
+                    )
                 await self.push_update()
 
             if current_temp <= self.target_temp and self.timer.is_running is not True:
