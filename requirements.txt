@@ -5,8 +5,8 @@ aiohttp-swagger==1.0.16
 #async-timeout==4.0.3
 aiojobs==1.4.0 
 aiosqlite==0.22.1 
-cryptography==50.0.2
-pyopenssl==26.4.0
+cryptography==51.0.1
+pyopenssl==26.5.1
 requests==2.34.2 
 voluptuous==0.16.0 
 pyfiglet==1.0.4 
