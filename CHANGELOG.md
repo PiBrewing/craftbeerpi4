@@ -1,5 +1,51 @@
 # Changelog
 
+## Server Version 4.8.0 (05.12.26):
+### Codename: St. Nicholas Bock
+
+### Maintenance:
+- Update required packages to latest versions
+- Upgrade to Python 3.11 compatibility for Raspberry Pi OS bookworm
+- Replace aiohttp-auth with aiohttp_session-based authentication
+- Drop aiohttp-route-decorator and aiohttp-security dependencies (unmaintained since 2017)
+- Use raw strings for route and regex patterns (Python 3.12+ compatibility)
+- Align log levels with actual events (info level for systemdata extension start)
+- Adapt aiohttp deprecated APIs and middleware usage
+- Update GitHub CI workflow to use native runners and cache Docker images
+
+### Fixes:
+- Fail safe behavior when sensors, logics, timers or MQTT go wrong:
+  - Handle NaN readings from sensors (e.g., disconnected probes) by switching off actors instead of leaving them energized
+  - Track sensor reading staleness and expire old values when sensors stop publishing
+  - Catch exceptions in kettle/fermenter logic, sensor, and actor loops with proper logging and notifications
+  - Switch off failed logic actors and mark logic as stopped
+  - Fix Timer.stop() to prevent starting next step when pausing fermentation
+  - Preserve step status and running timer when editing a running step
+  - Re-send retained MQTT messages on broker reconnect to prevent lost "off" states
+  - Switch off actors before stopping logics and steps on shutdown
+  - Ensure all cleanup handlers run on shutdown (don't skip following handlers on failure)
+- Fix MQTT reconnection in SatelliteController after broker disconnect
+- Close sensor log file when clearing logs to prevent file descriptor leak
+- Fix actor deletion and editing to properly stop loops and de-energize outputs
+- Fix fermenter deletion to stop its logic and steps
+- Bound /system/systeminfo iwlist call with 2s timeout to prevent freezing cbpi
+- Make config JSON writes atomic and handle unreadable files gracefully
+- Reject cross-site state-changing requests (CSRF protection)
+- Isolate tests to prevent test interdependencies
+- Fix sensor log chart requests when sensor has no log yet
+- Prevent issue in BasicController when plugins are removed but actors still in config
+- Add error handling for empty MQTT values
+- Add try-loop to MQTT sensor for robustness
+
+### Features:
+- Add HTTP long-polling transport for GUI via GET /events endpoint (alternative to WebSocket)
+- Send Cache-Control: no-cache on HTML responses to prevent browser caching issues
+- Add plugin hook to remove sensor data listeners
+- Harden /events endpoint: implement shutdown handler, notification cap, single serialization
+- Document what plugins see and can opt into (control value, stale_after)
+- Improve CI/CD workflow efficiency with native runners and Docker caching
+- Refresh apt index in CI workflow before installing packages (addresses stale package mirror issues)
+
 ## Server Version 4.7.4 (28.02.26):
 ### Codename: Winter Bock
 

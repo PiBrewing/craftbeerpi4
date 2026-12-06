@@ -14,7 +14,6 @@ from os import urandom
 
 import shortuuid
 from aiohttp import web
-from aiohttp_auth import auth
 from aiohttp_session import session_middleware
 from aiohttp_session.cookie_storage import EncryptedCookieStorage
 from aiohttp_swagger import setup_swagger
@@ -62,6 +61,35 @@ from voluptuous.schema_builder import message
 
 logger = logging.getLogger(__name__)
 
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+
+
+@web.middleware
+async def csrf_middleware(request, handler):
+    # No route is authenticated by cbpi itself, so a foreign page could replay the
+    # browser's cached proxy credentials: refuse cross-site state-changing requests.
+    if request.method in SAFE_METHODS:
+        return await handler(request)
+    fetch_site = request.headers.get("Sec-Fetch-Site")
+    if fetch_site is not None:
+        if fetch_site in ("same-origin", "none"):
+            return await handler(request)
+        logger.warning("Rejected cross-site %s %s (Sec-Fetch-Site: %s)", request.method, request.path, fetch_site)
+        raise web.HTTPForbidden(text="Cross-site request rejected")
+    origin = request.headers.get("Origin")
+    if origin is None:
+        return await handler(request)
+    origin_host = origin.split("://", 1)[1].lower() if "://" in origin else None
+    allowed = {request.headers.get("Host", "").lower()}
+    forwarded_host = request.headers.get("X-Forwarded-Host")
+    if forwarded_host:
+        allowed.add(forwarded_host.split(",")[0].strip().lower())
+    if origin_host and origin_host in allowed:
+        return await handler(request)
+    logger.warning("Rejected cross-site %s %s (Origin: %s)", request.method, request.path, origin)
+    raise web.HTTPForbidden(text="Cross-site request rejected")
+
+
 @web.middleware
 async def error_middleware(request, handler):
     try:
@@ -88,6 +116,16 @@ async def error_middleware(request, handler):
     return web.json_response(status=500, data={'error': message})
 
 
+def _isolated_cleanup(receiver):
+    async def cleanup(app):
+        try:
+            await receiver(app)
+        except Exception:
+            logger.exception("Cleanup handler {} failed".format(receiver))
+
+    return cleanup
+
+
 class CraftBeerPi:
 
     def __init__(self, configFolder):
@@ -106,9 +144,8 @@ class CraftBeerPi:
         
         logger.info("Init CraftBeerPI")
 
-        policy = auth.SessionTktAuthentication(urandom(32), 60, include_ip=True)
-        middlewares = [web.normalize_path_middleware(), session_middleware(EncryptedCookieStorage(urandom(32))),
-                       auth.auth_middleware(policy), error_middleware]
+        middlewares = [web.normalize_path_middleware(), csrf_middleware, session_middleware(EncryptedCookieStorage(urandom(32))),
+                       error_middleware]
         # max upload size increased to 5 Mb. Default is 1 Mb -> config and svg upload
         self.app = web.Application(middlewares=middlewares, client_max_size=5*1024*1024)
         self.app["cbpi"] = self
@@ -116,7 +153,8 @@ class CraftBeerPi:
         self._setup_shutdownhook()
         self.initializer = []
 
-        self.bus = CBPiEventBus(self.app.loop, self)
+        # the application has no loop before it starts: the bus picks its own
+        self.bus = CBPiEventBus(None, self)
         self.job = JobController(self)
         self.config = ConfigController(self)
         self.ws = CBPiWebSocket(self)
@@ -136,6 +174,16 @@ class CraftBeerPi:
         if str(self.static_config.get("mqtt", False)).lower() == "true":
             self.satellite: SatelliteController = SatelliteController(self)
         self.dashboard = DashboardController(self)
+
+        # Cleanup handlers run in registration order and the actor controller is
+        # registered first: actors were switched off while kettle/fermenter
+        # logics and steps still ran and could switch them back on. Switch the
+        # actors off once everything driving them has stopped.
+        # A handler that raises also stops the ones after it, so each is isolated.
+        self.app.on_cleanup.remove(self.actor.shutdown)
+        self.app.on_cleanup.append(self.actor.shutdown)
+        for i, receiver in enumerate(self.app.on_cleanup):
+            self.app.on_cleanup[i] = _isolated_cleanup(receiver)
 
         self.http_step = StepHttpEndpoints(self)
         self.http_recipe = RecipeHttpEndpoints(self)
@@ -269,7 +317,7 @@ class CraftBeerPi:
         f = Figlet(font='big')
         logger.warning("\n%s" % f.renderText("CraftBeerPi %s " % self.version))
         logger.warning("www.CraftBeerPi.com")
-        logger.warning("(c) 2021 - 2024 Manuel Fritsch / Alexander Vollkopf")
+        logger.warning("(c) 2021 - 2026 Manuel Fritsch / Alexander Vollkopf and the community")
 
     def _setup_http_index(self):
         async def http_index(request):
@@ -283,6 +331,16 @@ class CraftBeerPi:
 
         self.app.add_routes([web.get('/', http_index),
                              web.static('/static', os.path.join(os.path.dirname(__file__), "static"), show_index=True)])
+
+        async def html_no_cache(request, response):
+            # HTML pages (GUI index.html, plugin pages) carry no cache header by default,
+            # so browsers keep them heuristically, for days: after an update they keep
+            # running the old GUI. Force revalidation (cheap 304 thanks to the ETag).
+            # The hashed JS/CSS bundles they reference can stay cached.
+            if response.content_type == "text/html" and "Cache-Control" not in response.headers:
+                response.headers["Cache-Control"] = "no-cache"
+
+        self.app.on_response_prepare.append(html_no_cache)
         
     def testport(self, port=8000):
         HOST = "localhost"
@@ -329,7 +387,11 @@ class CraftBeerPi:
     def start(self):
         port=self.static_config.get("port",8000)
         if not self.testport(port):
-            web.run_app(self.init_serivces(), port=port)
+            # aiohttp waits up to shutdown_timeout (60 s by default) for open
+            # handlers before the cleanup hooks run, and a /ws client never
+            # finishes. systemd kills the service after 90 s, so the actors
+            # were never switched off and the final state never saved.
+            web.run_app(self.init_serivces(), port=port, shutdown_timeout=5)
         else:
             logging.error("Port {} is already in use! Please check, if server is already running (e.g. in automode)".format(port))
             exit(1)

@@ -15,6 +15,7 @@ import shortuuid
 import yaml
 from cbpi.api.dataclasses import Fermenter, FermenterStep, Props, Step
 from cbpi.controller.basic_controller2 import BasicController
+from cbpi.utils.utils import set_aside_corrupt_file, write_json_atomic
 from tabulate import tabulate
 
 from ..api.step import (CBPiFermentationStep, CBPiStep, StepMove, StepResult,
@@ -45,9 +46,7 @@ class FermentationController:
             is False
         ):
             logging.warning("Missing fermenter_data.json file. INIT empty file")
-            data = {"data": []}
-            destfile = self.cbpi.config_folder.get_file_path("fermenter_data.json")
-            json.dump(data, open(destfile, "w"), indent=4, sort_keys=True)
+            write_json_atomic(self.path, {"data": []})
 
         pathlib.Path(self.cbpi.config_folder.get_file_path("fermenterrecipes")).mkdir(
             parents=True, exist_ok=True
@@ -77,20 +76,17 @@ class FermentationController:
                     self.logger.error(e)
 
     async def load(self):
+        # a file that cannot be loaded is set aside instead of deleted,
+        # and cbpi starts with empty data
         try:
             with open(self.path) as json_file:
                 data = json.load(json_file)
-
-                for i in data["data"]:
-                    self.data.append(self._create(i))
-        except:
-            logging.warning("Invalid fermenter_data.json file - Creating empty file")
-            os.remove(self.path)
-            data = {"data": []}
-            destfile = self.cbpi.config_folder.get_file_path("fermenter_data.json")
-            json.dump(data, open(destfile, "w"), indent=4, sort_keys=True)
-            for i in data["data"]:
-                self.data.append(self._create(i))
+            items = list(map(lambda i: self._create(i), data["data"]))
+        except Exception as e:
+            if set_aside_corrupt_file(self.cbpi, self.path, e) is not None:
+                write_json_atomic(self.path, {"data": []})
+            items = []
+        self.data.extend(items)
 
     def _create_step(self, fermenter, item):
         id = item.get("id")
@@ -299,14 +295,22 @@ class FermentationController:
 
     async def delete(self, id: str):
         item = self._find_by_id(id)
+        if item is not None:
+            # a deleted fermenter kept its logic and steps running, still
+            # driving its actors, with nothing left in the GUI to stop them
+            try:
+                if item.instance is not None and item.instance.state is True:
+                    await item.instance.stop()
+            except Exception as e:
+                self.logger.error("Failed to stop logic of fermenter {}: {}".format(id, e))
+            await self.shutdown(None, id)
         self.data = list(filter(lambda item: item.id != id, self.data))
         self.save()
         self.push_update()
 
     def save(self):
         data = dict(data=list(map(lambda item: item.to_dict(), self.data)))
-        with open(self.path, "w") as file:
-            json.dump(data, file, indent=4, sort_keys=True)
+        write_json_atomic(self.path, data)
 
     def create_step(self, id, item):
         try:
@@ -340,6 +344,17 @@ class FermentationController:
         except Exception as e:
             self.logger.error(e)
 
+    @staticmethod
+    def _step_duration(props):
+        try:
+            return (
+                int(props.get("TimerM", 0) or 0)
+                + 60 * int(props.get("TimerH", 0) or 0)
+                + 1440 * int(props.get("TimerD", 0) or 0)
+            ) * 60
+        except (TypeError, ValueError):
+            return 0
+
     async def update_step(self, id, item):
         fermenter = self._find_by_id(id)
         stepid = item.get("id")
@@ -350,6 +365,26 @@ class FermentationController:
         name = item.get("name")
         props = Props(item.get("props"))
 
+        # Editing used to reset the step to initial while its old instance kept
+        # running unseen (its timer could still end the step). Stop the old
+        # instance, keep the status and the running timer (shifted by a change
+        # of duration), and restart the step if it was active.
+        old = self._find_step_by_id(fermenter.steps, stepid)
+        was_active = False
+        if old is not None:
+            status = old.status
+            was_active = status == StepState.ACTIVE
+            if old.instance is not None:
+                await old.instance.stop()
+            if old.endtime:
+                endtime = int(
+                    old.endtime + self._step_duration(props) - self._step_duration(old.props)
+                )
+            if was_active:
+                # paused unless the restart below succeeds
+                status = StepState.STOP
+        item = {**item, "endtime": endtime}
+
         logging.info("update step")
         try:
             type_cfg = self.steptypes.get(type)
@@ -359,7 +394,7 @@ class FermentationController:
             instance = clazz(self.cbpi, fermenter, item, props, self._done)
             logging.info(instance)
         except Exception as e:
-            logging.warning("Failed to create step instance %s - %s " % (item.id, e))
+            logging.warning("Failed to create step instance %s - %s " % (stepid, e))
             instance = None
         step = FermenterStep(
             id=stepid,
@@ -377,7 +412,10 @@ class FermentationController:
                 map(lambda old: step if old.id == step.id else old, fermenter.steps)
             )
         except Exception as e:
-            logging.info(e)
+            logging.error("Failed to update step {}: {}".format(stepid, e))
+
+        if was_active and instance is not None:
+            await self.start(fermenter.id)
 
         self.save()
 
@@ -432,7 +470,7 @@ class FermentationController:
 
             step = self._find_by_status(item.steps, StepState.ACTIVE)
             if step is not None:
-                logging.error("Steps already running")
+                logging.warning("Steps already running")
                 return
 
             step = self._find_by_status(item.steps, StepState.STOP)
