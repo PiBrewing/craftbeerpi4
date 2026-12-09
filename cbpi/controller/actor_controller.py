@@ -61,14 +61,14 @@ class ActorController(BasicController):
             item = self.find_by_id(id)
             if power is None:
                 logging.info("Power is none")
-                if item.power:
+                if item.power is not None:
                     power = item.power
                 else:
                     power = 100
 
             if output is None:
                 logging.info("Output is none")
-                if item.output:
+                if item.output is not None:
                     output = item.output
                 else:
                     output = 100
@@ -157,10 +157,10 @@ class ActorController(BasicController):
     async def actor_update(self, id, power, output=None, maxoutput=None):
         try:
             item = self.find_by_id(id)
-            if maxoutput:
+            if maxoutput is not None:
                 item.maxoutput = maxoutput
             item.power = round(power)
-            if output:
+            if output is not None:
                 item.output = round(output)
 
             # await self.push_udpate()

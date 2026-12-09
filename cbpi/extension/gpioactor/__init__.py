@@ -21,6 +21,57 @@ if mode == None:
     GPIO.setmode(GPIO.BCM)
 
 
+def _parse_duty(value):
+    """Parse a finite duty percentage clamped to [0, 100], or None if invalid."""
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if numeric != numeric or numeric in (float("inf"), float("-inf")):
+        return None
+    return max(0, min(100, numeric))
+
+
+def _clamp_duty(value):
+    """Return a finite duty percentage in [0, 100], failing safe to 0."""
+    parsed = _parse_duty(value)
+    return 0 if parsed is None else parsed
+
+
+def _warn_unchanged(actor):
+    """Warn when Set Power is called without a Power value."""
+    level = getattr(actor, "power", None)
+    actor_id = getattr(actor, "id", "the actor")
+    message = (
+        "Set Power was sent with no value, so {} was left at {}. Enter a "
+        "number from 0 to 100 to change it.".format(
+            actor_id,
+            "its current level" if level is None else "{}%".format(level),
+        )
+    )
+    logger.warning("ACTOR %s - %s", actor_id, message)
+    try:
+        from cbpi.api.dataclasses import NotificationType
+
+        actor.cbpi.notify("Set Power", message, NotificationType.WARNING)
+    except Exception:
+        pass
+
+
+def _commanded_duty(actor, Power):
+    """Validate a Set Power command; leave level unchanged on None, raise on bad input."""
+    if Power is None:
+        current = getattr(actor, "power", None)
+        return _clamp_duty(current if current is not None else 0)
+    parsed = _parse_duty(Power)
+    if parsed is None:
+        raise ValueError(
+            "Set Power needs a number from 0 to 100, not {!r}. The level was "
+            "left unchanged at {}.".format(Power, getattr(actor, "power", None))
+        )
+    return parsed
+
+
 @parameters(
     [
         Property.Select(
@@ -79,12 +130,10 @@ class GPIOActor(CBPiActor):
             )
         ],
     )
-    async def setpower(self, Power=100, **kwargs):
-        self.power = int(Power)
-        if self.power < 0:
-            self.power = 0
-        if self.power > 100:
-            self.power = 100
+    async def setpower(self, Power=None, **kwargs):
+        if Power is None:
+            _warn_unchanged(self)
+        self.power = _commanded_duty(self, Power)
         await self.set_power(self.power)
 
     def get_GPIO_state(self, state):
@@ -106,13 +155,13 @@ class GPIOActor(CBPiActor):
 
     async def on(self, power=None):
         if power is not None:
-            self.power = power
+            self.power = _clamp_duty(power)
         else:
             self.power = 100
         #        await self.set_power(self.power)
 
         logger.info("ACTOR %s ON - GPIO %s " % (self.id, self.gpio))
-        GPIO.output(self.gpio, self.get_GPIO_state(1))
+        GPIO.output(self.gpio, self.get_GPIO_state(1 if self.power > 0 else 0))
         self.state = True
 
     async def off(self):
@@ -199,13 +248,11 @@ class GPIOPWMActor(CBPiActor):
             )
         ],
     )
-    async def setpower(self, Power=100, **kwargs):
+    async def setpower(self, Power=None, **kwargs):
         logging.info(Power)
-        self.power = int(Power)
-        if self.power < 0:
-            self.power = 0
-        if self.power > 100:
-            self.power = 100
+        if Power is None:
+            _warn_unchanged(self)
+        self.power = _commanded_duty(self, Power)
         await self.set_power(self.power)
 
     async def on_start(self):
