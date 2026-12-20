@@ -2,11 +2,6 @@
 import asyncio
 import socket
 import sys
-
-try:
-    from asyncio import WindowsSelectorEventLoopPolicy, set_event_loop_policy
-except ImportError:
-    pass
 import json
 import logging
 import os
@@ -132,7 +127,12 @@ class CraftBeerPi:
 
         operationsystem= sys.platform
         if operationsystem.startswith('win'):
-            set_event_loop_policy(WindowsSelectorEventLoopPolicy())
+            if sys.version_info < (3, 14):
+                try:
+                    from asyncio import WindowsSelectorEventLoopPolicy, set_event_loop_policy
+                    set_event_loop_policy(WindowsSelectorEventLoopPolicy())
+                except ImportError:
+                    pass
 
         self.path = os.sep.join(os.path.abspath(__file__).split(os.sep)[:-1])  # The path to the package dir
         
