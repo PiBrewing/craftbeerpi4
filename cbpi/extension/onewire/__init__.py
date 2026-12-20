@@ -22,6 +22,28 @@ def getSensors():
         return []
 
 
+def _scratchpad_is_empty(crc_line):
+    """True when the DS18B20 returned nine zero bytes.
+
+    An unpowered or unresponsive part answers with an all-zero scratchpad.
+    The driver computes CRC-8 over nine zero bytes, gets 0x00, matches the
+    stored 0x00 CRC byte, and reports YES with t=0 (0 C / 32 F). Left
+    unchecked, that refreshes ReadThread.timestamp and defeats stale_after,
+    feeding a fresh 0 C reading to kettle control.
+
+    A genuine 0 C ice-water reading still carries non-zero alarm, config, and
+    reserved bytes in positions 2 through 7 (e.g. 00 00 4b 46 7f ff 0c 10 ...),
+    so it is accepted normally.
+    """
+    fields = crc_line.split(" ")
+    if len(fields) < 9:
+        return False
+    try:
+        return all(int(b, 16) == 0 for b in fields[:9])
+    except ValueError:
+        return False
+
+
 class ReadThread(threading.Thread):
 
     value = 0
@@ -33,6 +55,7 @@ class ReadThread(threading.Thread):
         self.timestamp = None
         self.sensor_name = sensor_name
         self.runnig = True
+        self._empty_scratchpad_logged = False
 
     def shutdown(self):
         pass
@@ -50,10 +73,22 @@ class ReadThread(threading.Thread):
                     "/sys/bus/w1/devices/%s/w1_slave" % self.sensor_name, "r"
                 ) as content_file:
                     content = content_file.read()
-                    if content.split("\n")[0].split(" ")[11] == "YES":
-                        temp = float(content.split("=")[-1]) / 1000  # temp in Celcius
-                        self.value = temp
-                        self.timestamp = time.monotonic()
+                    crc_line = content.split("\n")[0]
+                    if crc_line.split(" ")[11] == "YES":
+                        if _scratchpad_is_empty(crc_line):
+                            if not self._empty_scratchpad_logged:
+                                self._empty_scratchpad_logged = True
+                                logging.warning(
+                                    "OneWire %s: ignoring all-zero scratchpad "
+                                    "(passes CRC as 0 C); further occurrences "
+                                    "suppressed until a valid read recovers",
+                                    self.sensor_name,
+                                )
+                        else:
+                            temp = float(content.split("=")[-1]) / 1000  # temp in Celcius
+                            self.value = temp
+                            self.timestamp = time.monotonic()
+                            self._empty_scratchpad_logged = False
             except:
                 pass
 
